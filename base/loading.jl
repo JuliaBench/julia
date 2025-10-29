@@ -687,7 +687,7 @@ function base_project(project_file)
     return nothing
 end
 
-function project_deps_get(env::String, name::String)::Union{Nothing,PkgId}
+function project_deps_get(env::String, name::String)::Union{Nothing,ApiId}
     project_file = env_project_file(env)
     if project_file isa String
         pkg_uuid = explicit_project_deps_get(project_file, name)
@@ -698,47 +698,64 @@ function project_deps_get(env::String, name::String)::Union{Nothing,PkgId}
     return nothing
 end
 
-function package_get(project_file, where::PkgId, name::String)
+function package_get_deps_here(project_file, name::String)::Union{Nothing,ApiId}
+    # if `where` matches the project, use [deps] section as manifest, and stop searching
+    pkg_uuid = explicit_project_deps_get(project_file, name)
+    pkg_uuid === nothing && return nothing
+    pkgid = PkgId(pkg_uuid, name)
+    return ApiId(pkgid, explicit_project_compat_get(project_file, name))
+end
+
+function package_get(project_file, where::PkgId, name::String)::Union{Nothing,ApiId}
     proj = project_file_name_uuid(project_file, where.name)
     if proj == where
-        # if `where` matches the project, use [deps] section as manifest, and stop searching
-        pkg_uuid = explicit_project_deps_get(project_file, name)
-        return PkgId(pkg_uuid, name)
+        return package_get_deps_here(project_file, name)
     end
     return nothing
 end
 
-function manifest_deps_get(env::String, where::PkgId, name::String)::Union{Nothing,PkgId}
+function package_extension_get(project_file, where::PkgId, name::String)::Union{Nothing,ApiId}
+    d = parsed_toml(project_file)
+    exts = get(d, "extensions", nothing)::Union{Dict{String, Any}, Nothing}
+    if exts !== nothing
+        proj = project_file_name_uuid(project_file, where.name)
+        # Check if `where` is an extension of the project
+        if where.name in keys(exts) && where.uuid == uuid5(proj.uuid::UUID, where.name)
+            # Extensions can load weak deps...
+            weakdeps = get(d, "weakdeps", nothing)::Union{Dict{String, Any}, Nothing}
+            if weakdeps !== nothing
+                wuuid = get(weakdeps, name, nothing)::Union{String, Nothing}
+                if wuuid !== nothing
+                    return ApiId(PkgId(UUID(wuuid), name),
+                        explicit_project_compat_get(project_file, name))
+                end
+            end
+            # ... and they can load same deps as the project itself
+            return package_get_deps_here(project_file, name)
+        end
+    end
+    return nothing
+end
+
+function manifest_deps_get(env::String, where::PkgId, name::String)::Union{Nothing,ApiId}
     uuid = where.uuid
     @assert uuid !== nothing
     project_file = env_project_file(env)
     if project_file isa String
+        # 1. Are we loading into the top-level project itself? dependencies come from [deps]
         pkg = package_get(project_file, where, name)
         pkg === nothing || return pkg
-        d = parsed_toml(project_file)
-        exts = get(d, "extensions", nothing)::Union{Dict{String, Any}, Nothing}
-        if exts !== nothing
-            proj = project_file_name_uuid(project_file, where.name)
-            # Check if `where` is an extension of the project
-            if where.name in keys(exts) && where.uuid == uuid5(proj.uuid::UUID, where.name)
-                # Extensions can load weak deps...
-                weakdeps = get(d, "weakdeps", nothing)::Union{Dict{String, Any}, Nothing}
-                if weakdeps !== nothing
-                    wuuid = get(weakdeps, name, nothing)::Union{String, Nothing}
-                    if wuuid !== nothing
-                        return PkgId(UUID(wuuid), name)
-                    end
-                end
-                # ... and they can load same deps as the project itself
-                mby_uuid = explicit_project_deps_get(project_file, name)
-                mby_uuid === nothing || return PkgId(mby_uuid, name)
-            end
-        end
-        # look for manifest file and `where` stanza
+
+        # 2. Are we an extension of the top-level project? dependencies come from [weakdeps] and [deps]
+        pkg = package_extension_get(project_file, where, name)
+        pkg === nothing || return pkg
+
+        # 3. All other cases, dependencies come from the manifest
         return explicit_manifest_deps_get(project_file, where, name)
     elseif project_file
         # if env names a directory, search it
-        return implicit_manifest_deps_get(env, where, name)
+        # Since we don't have a project file, there's no compat info and we always load latest API
+        return ApiId(implicit_manifest_deps_get(env, where, name), nothing)
     end
     return nothing
 end
@@ -941,6 +958,13 @@ function explicit_project_deps_get(project_file::String, name::String, ext::Unio
     return nothing
 end
 
+function explicit_project_compat_get(project_file::String, name::String)
+    d = parsed_toml(project_file)
+    compat = get(d, "compat", nothing)::Union{Dict{String, Any}, Nothing}
+    compat === nothing && return nothing
+    return get(compat, name, nothing)
+end
+
 function is_v1_format_manifest(raw_manifest::Dict{String})
     if haskey(raw_manifest, "manifest_format")
         mf = raw_manifest["manifest_format"]
@@ -964,14 +988,40 @@ function get_deps(raw_manifest::Dict)
     end
 end
 
+function dep_stanza_get(stanza::Dict{String, Any}, name)::Union{ApiId, Nothing}
+    for (dep, uuid_or_obj) in deps
+        if dep == name
+            if uuid_or_obj isa String
+                # uuid specified, but no API compat
+                return ApiId(PkgId(name, UUID(uuid_or_obj)), nothing)
+            else
+                api_compat = get(uuid_or_obj, "compat", nothing)::Union{Nothing, String}
+                uuid = get(uuid_or_obj, "uuid", nothing)::Union{Nothing, String}
+                uuid === nothing && @goto done
+            end
+        end
+    end
+    return nothing
+end
+
+function dep_stanza_get(stanza::Vector{String}, name::String)
+    for dep in stanza
+        if dep == name
+            return ApiId(PkgId(name), nothing)
+        end
+    end
+    return nothing
+end
+
 # find `where` stanza and return the PkgId for `name`
 # return `nothing` if it did not find `where` (indicating caller should continue searching)
-function explicit_manifest_deps_get(project_file::String, where::PkgId, name::String)::Union{Nothing,PkgId}
+function explicit_manifest_deps_get(project_file::String, where::PkgId, name::String)::Union{Nothing,ApiId}
     manifest_file = project_file_manifest_path(project_file)
     manifest_file === nothing && return nothing # manifest not found--keep searching LOAD_PATH
     d = get_deps(parsed_toml(manifest_file))
     found_where = false
     found_name = false
+    api_compat::Union{Nothing, String} = nothing
     for (dep_name, entries) in d
         entries::Vector{Any}
         for entry in entries
@@ -983,19 +1033,12 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
             deps = get(entry, "deps", nothing)::Union{Vector{String}, Dict{String, Any}, Nothing}
             if UUID(uuid) === where.uuid
                 found_where = true
-                if deps isa Vector{String}
-                    found_name = name in deps
-                    found_name && @goto done
-                elseif deps isa Dict{String, Any}
-                    deps = deps::Dict{String, Any}
-                    for (dep, uuid) in deps
-                        uuid::String
-                        if dep === name
-                            return PkgId(UUID(uuid), name)
-                        end
-                    end
-                end
-            else # Check for extensions
+                dep = dep_stanza_get(deps, name)
+                dep === nothing && continue
+                api_compat = dep.compat
+                @goto done
+            else
+                # Check if we're trying to loading into a package that is an extension
                 extensions = get(entry, "extensions", nothing)
                 if extensions !== nothing
                     if haskey(extensions, where.name) && where.uuid == uuid5(UUID(uuid), where.name)
@@ -1004,26 +1047,18 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
                             return PkgId(UUID(uuid), name)
                         end
                         exts = extensions[where.name]::Union{String, Vector{String}}
-                        weakdeps = get(entry, "weakdeps", nothing)::Union{Vector{String}, Dict{String, Any}, Nothing}
                         if (exts isa String && name == exts) || (exts isa Vector{String} && name in exts)
+                            # Check if we're trying to load an extension trigger - this is required to be a dep
+                            # or weakdep of the package that hosts the extension
+                            weakdeps = get(entry, "weakdeps", nothing)::Union{Vector{String}, Dict{String, Any}, Nothing}
                             for deps′ in [weakdeps, deps]
-                                    if deps′ !== nothing
-                                        if deps′ isa Vector{String}
-                                            found_name = name in deps′
-                                            found_name && @goto done
-                                        elseif deps′ isa Dict{String, Any}
-                                            deps′ = deps′::Dict{String, Any}
-                                            for (dep, uuid) in deps′
-                                                uuid::String
-                                                if dep === name
-                                                    return PkgId(UUID(uuid), name)
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
+                                dep = dep_stanza_get(deps′, name)
+                                dep === nothing && continue
+                                api_compat = dep.compat
+                                @goto done
                             end
-                        # `name` is not an ext, do standard lookup as if this was the parent
+                        end
+                        # Finally, neither of these matched
                         return identify_package(PkgId(UUID(uuid), dep_name), name)
                     end
                 end
@@ -1032,7 +1067,7 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
     end
     @label done
     found_where || return nothing
-    found_name || return PkgId(name)
+    found_name || return ApiId(PkgId(name), nothing)
     # Only reach here if deps was not a dict which mean we have a unique name for the dep
     name_deps = get(d, name, nothing)::Union{Nothing, Vector{Any}}
     if name_deps === nothing || length(name_deps) != 1
@@ -1041,7 +1076,7 @@ function explicit_manifest_deps_get(project_file::String, where::PkgId, name::St
     entry = first(name_deps::Vector{Any})::Dict{String, Any}
     uuid = get(entry, "uuid", nothing)::Union{String, Nothing}
     uuid === nothing && return nothing
-    return PkgId(UUID(uuid), name)
+    return ApiId(PkgId(UUID(uuid), name), api_compat)
 end
 
 # find `uuid` stanza, return the corresponding path
@@ -2783,6 +2818,21 @@ function __require_prelocked(pkg::PkgId, env)
         end
     end
     return loaded
+end
+
+function lookup_api(loaded::Module, api::ApiId)
+    if !isdefined(loaded, :_get_versioned_api)
+        return loaded
+    end
+    return loaded._get_versioned_api(api.api)
+end
+
+function __require_prelocked(apikey::ApiId, env)
+    loaded = __require_prelocked(apikey.pkg, env)
+    if apikey.api === nothing
+        return loaded
+    end
+    return invokelatest(lookup_api, loaded, apikey)
 end
 
 # load a serialized file directly, including dependencies (without checking staleness except for immediate conflicts)
